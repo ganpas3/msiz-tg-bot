@@ -14,7 +14,7 @@ from aiogram.types import (
 # Токен подтянется автоматически из настроек Bothost
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 # Впишите сюда числовые ID админов через запятую
-ADMINS = [5281048084, 8962080556] 
+ADMINS = [123456789] 
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
@@ -55,7 +55,7 @@ def save_first_nickname(user_id: int, nickname: str):
 class BotStates(StatesGroup):
     waiting_for_nickname = State()
     waiting_for_complaint = State()
-    admin_replying = State() # Состояние для ответа админа
+    admin_replying = State()
 
 main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
@@ -101,7 +101,6 @@ async def get_nickname(message: types.Message, state: FSMContext):
         f"{warning_text}"
     )
     
-    # Кнопки для админа под заявкой
     admin_kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✅ Принять в вайтлист", callback_data=f"wl_accept_{user.id}")],
         [InlineKeyboardButton(text="💬 Ответить игроку", callback_data=f"reply_{user.id}")]
@@ -119,7 +118,13 @@ async def get_nickname(message: types.Message, state: FSMContext):
 # --- ЖАЛОБА ---
 @dp.message(F.text == "⚠️ Написать жалобу")
 async def process_complaint_btn(message: types.Message, state: FSMContext):
-    await message.answer("Опиши суть жалобы подробно (укажи ник нарушителя и детали):")
+    template_text = (
+        "Опиши жалобу одним сообщением по следующему шаблону (нажми на шаблон ниже, чтобы скопировать):\n\n"
+        "<code>1. Нарушенное правило: \n"
+        "2. Описание ситуации: \n"
+        "3. Доказательства: </code>"
+    )
+    await message.answer(template_text, parse_mode="HTML")
     await state.set_state(BotStates.waiting_for_complaint)
 
 @dp.message(BotStates.waiting_for_complaint)
@@ -127,13 +132,17 @@ async def get_complaint(message: types.Message, state: FSMContext):
     complaint_text = message.text
     user = message.from_user
     
+    # Ищем игровой ник игрока в базе
+    saved_nick = get_first_nickname(user.id)
+    nick_display = f"<code>{saved_nick}</code>" if saved_nick else "<i>не указан (не подавал заявку)</i>"
+    
     admin_text = (
         f"🚨 <b>Новая жалоба!</b>\n"
-        f"От: {user.full_name} (@{user.username or 'скрыт'}, ID: <code>{user.id}</code>)\n\n"
+        f"Игровой ник: {nick_display}\n"
+        f"Telegram: {user.full_name} (@{user.username or 'скрыт'}, ID: <code>{user.id}</code>)\n\n"
         f"<b>Текст жалобы:</b>\n{complaint_text}"
     )
     
-    # Кнопка ответа под жалобой
     admin_kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💬 Ответить по жалобе", callback_data=f"reply_{user.id}")]
     ])
@@ -148,8 +157,6 @@ async def get_complaint(message: types.Message, state: FSMContext):
     await state.clear()
 
 # --- ОБРАБОТКА НАЖАТИЙ НА КНОПКИ АДМИНОМ ---
-
-# 1. Быстрое принятие в вайтлист
 @dp.callback_query(F.data.startswith("wl_accept_"))
 async def process_wl_accept(callback: types.CallbackQuery):
     if callback.from_user.id not in ADMINS:
@@ -163,7 +170,6 @@ async def process_wl_accept(callback: types.CallbackQuery):
             "🎉 <b>Твоя заявка одобрена!</b>\nТы добавлен в вайтлист сервера. Приятной игры!",
             parse_mode="HTML"
         )
-        # Меняем текст у админа, чтобы было видно, что заявка закрыта
         await callback.message.edit_text(
             callback.message.html_text + f"\n\n✅ <i>Одобрено администратором {callback.from_user.full_name}</i>",
             parse_mode="HTML"
@@ -172,7 +178,6 @@ async def process_wl_accept(callback: types.CallbackQuery):
     except Exception as e:
         await callback.answer("Не удалось отправить сообщение (возможно, игрок заблокировал бота).", show_alert=True)
 
-# 2. Нажатие на кнопку "Ответить"
 @dp.callback_query(F.data.startswith("reply_"))
 async def process_admin_reply_btn(callback: types.CallbackQuery, state: FSMContext):
     if callback.from_user.id not in ADMINS:
@@ -180,7 +185,6 @@ async def process_admin_reply_btn(callback: types.CallbackQuery, state: FSMConte
         
     target_user_id = int(callback.data.split("_")[1])
     
-    # Запоминаем, какому игроку отвечает админ
     await state.update_data(target_user_id=target_user_id)
     await state.set_state(BotStates.admin_replying)
     
@@ -191,7 +195,6 @@ async def process_admin_reply_btn(callback: types.CallbackQuery, state: FSMConte
     )
     await callback.answer()
 
-# 3. Отправка текста от админа игроку
 @dp.message(BotStates.admin_replying)
 async def send_reply_to_user(message: types.Message, state: FSMContext):
     data = await state.get_data()
