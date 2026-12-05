@@ -14,7 +14,7 @@ from aiogram.types import (
 # Токен подтянется автоматически из настроек Bothost
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 # Впишите сюда числовые ID админов через запятую
-ADMINS = [123456789] 
+ADMINS = [5281048084, 8962080556] 
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
