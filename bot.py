@@ -1,24 +1,61 @@
 import os
+import sqlite3
 import asyncio
 import logging
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import (
+    ReplyKeyboardMarkup, KeyboardButton,
+    InlineKeyboardMarkup, InlineKeyboardButton
+)
 
-# Токен подтянется автоматически из настроек Bothost!
+# Токен подтянется автоматически из настроек Bothost
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-# Впишите сюда числовые ID админов через запятую, например: [123456789, 987654321]
+# Впишите сюда числовые ID админов через запятую
 ADMINS = [5281048084, 8962080556] 
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-class UserState(StatesGroup):
+# --- РАБОТА С БАЗОЙ ДАННЫХ ---
+def init_db():
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS whitelist_requests (
+            user_id INTEGER PRIMARY KEY,
+            first_nickname TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def get_first_nickname(user_id: int):
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT first_nickname FROM whitelist_requests WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+def save_first_nickname(user_id: int, nickname: str):
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT OR IGNORE INTO whitelist_requests (user_id, first_nickname)
+        VALUES (?, ?)
+    """, (user_id, nickname))
+    conn.commit()
+    conn.close()
+
+# --- СОСТОЯНИЯ И КНОПКИ ---
+class BotStates(StatesGroup):
     waiting_for_nickname = State()
     waiting_for_complaint = State()
+    admin_replying = State() # Состояние для ответа админа
 
 main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
@@ -36,53 +73,144 @@ async def cmd_start(message: types.Message, state: FSMContext):
         reply_markup=main_keyboard
     )
 
+# --- ЗАЯВКА В ВАЙТЛИСТ ---
 @dp.message(F.text == "📝 Заявка в вайтлист")
 async def process_whitelist_btn(message: types.Message, state: FSMContext):
     await message.answer("Напиши свой игровой ник для добавления в вайтлист:")
-    await state.set_state(UserState.waiting_for_nickname)
+    await state.set_state(BotStates.waiting_for_nickname)
 
-@dp.message(UserState.waiting_for_nickname)
+@dp.message(BotStates.waiting_for_nickname)
 async def get_nickname(message: types.Message, state: FSMContext):
     nickname = message.text
     user = message.from_user
+    
+    first_nickname = get_first_nickname(user.id)
+    if first_nickname:
+        warning_text = (
+            f"\n\n⚠️ <b>Внимание:</b> игрок с этого аккаунта уже отправлял заявку ранее!\n"
+            f"Самый первый ник: <code>{first_nickname}</code>"
+        )
+    else:
+        warning_text = ""
+        save_first_nickname(user.id, nickname)
+
     admin_text = (
         f"🆕 <b>Новая заявка в вайтлист!</b>\n"
         f"Ник: <code>{nickname}</code>\n"
         f"Отправил: {user.full_name} (@{user.username or 'скрыт'}, ID: <code>{user.id}</code>)"
+        f"{warning_text}"
     )
+    
+    # Кнопки для админа под заявкой
+    admin_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Принять в вайтлист", callback_data=f"wl_accept_{user.id}")],
+        [InlineKeyboardButton(text="💬 Ответить игроку", callback_data=f"reply_{user.id}")]
+    ])
+    
     for admin_id in ADMINS:
         try:
-            await bot.send_message(admin_id, admin_text, parse_mode="HTML")
+            await bot.send_message(admin_id, admin_text, parse_mode="HTML", reply_markup=admin_kb)
         except Exception as e:
             logging.error(f"Ошибка отправки админу {admin_id}: {e}")
 
     await message.answer("✅ Твой ник отправлен администрации! Ожидай добавления.", reply_markup=main_keyboard)
     await state.clear()
 
+# --- ЖАЛОБА ---
 @dp.message(F.text == "⚠️ Написать жалобу")
 async def process_complaint_btn(message: types.Message, state: FSMContext):
     await message.answer("Опиши суть жалобы подробно (укажи ник нарушителя и детали):")
-    await state.set_state(UserState.waiting_for_complaint)
+    await state.set_state(BotStates.waiting_for_complaint)
 
-@dp.message(UserState.waiting_for_complaint)
+@dp.message(BotStates.waiting_for_complaint)
 async def get_complaint(message: types.Message, state: FSMContext):
     complaint_text = message.text
     user = message.from_user
+    
     admin_text = (
         f"🚨 <b>Новая жалоба!</b>\n"
         f"От: {user.full_name} (@{user.username or 'скрыт'}, ID: <code>{user.id}</code>)\n\n"
         f"<b>Текст жалобы:</b>\n{complaint_text}"
     )
+    
+    # Кнопка ответа под жалобой
+    admin_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Ответить по жалобе", callback_data=f"reply_{user.id}")]
+    ])
+    
     for admin_id in ADMINS:
         try:
-            await bot.send_message(admin_id, admin_text, parse_mode="HTML")
+            await bot.send_message(admin_id, admin_text, parse_mode="HTML", reply_markup=admin_kb)
         except Exception as e:
             logging.error(f"Ошибка отправки админу {admin_id}: {e}")
 
     await message.answer("✅ Жалоба передана администрации. Спасибо за обращение!", reply_markup=main_keyboard)
     await state.clear()
 
+# --- ОБРАБОТКА НАЖАТИЙ НА КНОПКИ АДМИНОМ ---
+
+# 1. Быстрое принятие в вайтлист
+@dp.callback_query(F.data.startswith("wl_accept_"))
+async def process_wl_accept(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMINS:
+        return await callback.answer("Нет прав!", show_alert=True)
+        
+    target_user_id = int(callback.data.split("_")[2])
+    
+    try:
+        await bot.send_message(
+            target_user_id,
+            "🎉 <b>Твоя заявка одобрена!</b>\nТы добавлен в вайтлист сервера. Приятной игры!",
+            parse_mode="HTML"
+        )
+        # Меняем текст у админа, чтобы было видно, что заявка закрыта
+        await callback.message.edit_text(
+            callback.message.html_text + f"\n\n✅ <i>Одобрено администратором {callback.from_user.full_name}</i>",
+            parse_mode="HTML"
+        )
+        await callback.answer("Игрок уведомлен!")
+    except Exception as e:
+        await callback.answer("Не удалось отправить сообщение (возможно, игрок заблокировал бота).", show_alert=True)
+
+# 2. Нажатие на кнопку "Ответить"
+@dp.callback_query(F.data.startswith("reply_"))
+async def process_admin_reply_btn(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMINS:
+        return await callback.answer("Нет прав!", show_alert=True)
+        
+    target_user_id = int(callback.data.split("_")[1])
+    
+    # Запоминаем, какому игроку отвечает админ
+    await state.update_data(target_user_id=target_user_id)
+    await state.set_state(BotStates.admin_replying)
+    
+    await callback.message.answer(
+        f"✍️ Напиши сообщение для игрока (ID: <code>{target_user_id}</code>).\n"
+        f"<i>Чтобы отменить отправку, нажми /start</i>",
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+# 3. Отправка текста от админа игроку
+@dp.message(BotStates.admin_replying)
+async def send_reply_to_user(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    target_user_id = data.get("target_user_id")
+    
+    try:
+        await bot.send_message(
+            target_user_id,
+            f"📩 <b>Ответ от администрации сервера:</b>\n\n{message.text}",
+            parse_mode="HTML"
+        )
+        await message.answer("✅ Ответ успешно отправлен игроку!", reply_markup=main_keyboard)
+    except Exception as e:
+        await message.answer(f"❌ Не удалось отправить сообщение игроку (возможно, он заблокировал бота).", reply_markup=main_keyboard)
+        
+    await state.clear()
+
 async def main():
+    init_db()
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
