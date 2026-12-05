@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 import asyncio
 import logging
@@ -14,11 +15,18 @@ from aiogram.types import (
 # Токен подтянется автоматически из настроек Bothost
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 # Впишите сюда числовые ID админов через запятую
-ADMINS = [5281048084, 8962080556] 
+ADMINS = [123456789] 
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
+# --- ПРОВЕРКА НИКА MINECRAFT ---
+def is_valid_mc_nickname(nickname: str) -> bool:
+    if not nickname:
+        return False
+    # Строго латиница (a-z, A-Z), цифры (0-9) и нижнее подчеркивание (_), длина от 3 до 16 символов
+    return bool(re.fullmatch(r"[a-zA-Z0-9_]{3,16}", nickname))
 
 # --- РАБОТА С БАЗОЙ ДАННЫХ ---
 def init_db():
@@ -81,7 +89,24 @@ async def process_whitelist_btn(message: types.Message, state: FSMContext):
 
 @dp.message(BotStates.waiting_for_nickname)
 async def get_nickname(message: types.Message, state: FSMContext):
-    nickname = message.text
+    # Проверяем, что игрок отправил текст, а не картинку/стикер
+    if not message.text:
+        return await message.answer("❌ Пожалуйста, отправь игровой ник текстом.")
+
+    nickname = message.text.strip()
+    
+    # Проверяем ник на соответствие стандартам Minecraft
+    if not is_valid_mc_nickname(nickname):
+        return await message.answer(
+            "❌ <b>Некорректный никнейм для Minecraft!</b>\n\n"
+            "Ник должен соответствовать правилам игры:\n"
+            "• Длина от <b>3 до 16 символов</b>\n"
+            "• Только <b>латинские буквы</b> (a–z, A–Z), <b>цифры</b> (0–9) и <b>нижнее подчеркивание</b> (_)\n"
+            "• Без пробелов и русских букв\n\n"
+            "Попробуй ввести правильный ник ещё раз:",
+            parse_mode="HTML"
+        )
+
     user = message.from_user
     
     first_nickname = get_first_nickname(user.id)
@@ -129,10 +154,12 @@ async def process_complaint_btn(message: types.Message, state: FSMContext):
 
 @dp.message(BotStates.waiting_for_complaint)
 async def get_complaint(message: types.Message, state: FSMContext):
+    if not message.text:
+        return await message.answer("❌ Пожалуйста, опиши жалобу текстом (скриншоты можно прикрепить ссылкой).")
+
     complaint_text = message.text
     user = message.from_user
     
-    # Ищем игровой ник игрока в базе
     saved_nick = get_first_nickname(user.id)
     nick_display = f"<code>{saved_nick}</code>" if saved_nick else "<i>не указан (не подавал заявку)</i>"
     
