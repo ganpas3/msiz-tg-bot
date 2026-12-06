@@ -17,6 +17,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 # Впишите сюда числовые ID админов через запятую
 ADMINS = [5281048084, 8962080556] 
 
+# Черный список забаненных ников (вписывать маленькими буквами для точной проверки)
+BANNED_NICKS = {"svekla2303", "thelegendim", "30suharik03"}
+
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -25,7 +28,6 @@ dp = Dispatcher()
 def is_valid_mc_nickname(nickname: str) -> bool:
     if not nickname:
         return False
-    # Строго латиница (a-z, A-Z), цифры (0-9) и нижнее подчеркивание (_), длина от 3 до 16 символов
     return bool(re.fullmatch(r"[a-zA-Z0-9_]{3,16}", nickname))
 
 # --- РАБОТА С БАЗОЙ ДАННЫХ ---
@@ -48,6 +50,18 @@ def get_first_nickname(user_id: int):
     row = cursor.fetchone()
     conn.close()
     return row[0] if row else None
+
+def is_nickname_taken_by_other(nickname: str, current_user_id: int) -> bool:
+    conn = sqlite3.connect("users.db")
+    cursor = conn.cursor()
+    # Проверяем совпадение без учета регистра (LOWER), но исключаем самого отправителя
+    cursor.execute(
+        "SELECT user_id FROM whitelist_requests WHERE LOWER(first_nickname) = LOWER(?) AND user_id != ?",
+        (nickname, current_user_id)
+    )
+    row = cursor.fetchone()
+    conn.close()
+    return row is not None
 
 def save_first_nickname(user_id: int, nickname: str):
     conn = sqlite3.connect("users.db")
@@ -89,13 +103,13 @@ async def process_whitelist_btn(message: types.Message, state: FSMContext):
 
 @dp.message(BotStates.waiting_for_nickname)
 async def get_nickname(message: types.Message, state: FSMContext):
-    # Проверяем, что игрок отправил текст, а не картинку/стикер
     if not message.text:
         return await message.answer("❌ Пожалуйста, отправь игровой ник текстом.")
 
     nickname = message.text.strip()
+    user = message.from_user
     
-    # Проверяем ник на соответствие стандартам Minecraft
+    # 1. Проверка на стандарты Minecraft
     if not is_valid_mc_nickname(nickname):
         return await message.answer(
             "❌ <b>Некорректный никнейм для Minecraft!</b>\n\n"
@@ -107,8 +121,23 @@ async def get_nickname(message: types.Message, state: FSMContext):
             parse_mode="HTML"
         )
 
-    user = message.from_user
-    
+    # 2. Проверка по черному списку забаненных игроков
+    if nickname.lower() in BANNED_NICKS:
+        return await message.answer(
+            "⛔ <b>Заявка отклонена!</b>\n"
+            "Этот игровой никнейм находится в перманентном бане на сервере. Введи другой ник:",
+            parse_mode="HTML"
+        )
+
+    # 3. Проверка, не занят ли этот ник другим игроком
+    if is_nickname_taken_by_other(nickname, user.id):
+        return await message.answer(
+            "❌ <b>Этот никнейм уже занят!</b>\n"
+            "Игрок с таким ником уже подавал заявку в вайтлист. Пожалуйста, введи другой ник:",
+            parse_mode="HTML"
+        )
+
+    # Проверяем, отправлял ли этот же пользователь заявку ранее
     first_nickname = get_first_nickname(user.id)
     if first_nickname:
         warning_text = (
@@ -236,12 +265,3 @@ async def send_reply_to_user(message: types.Message, state: FSMContext):
         await message.answer("✅ Ответ успешно отправлен игроку!", reply_markup=main_keyboard)
     except Exception as e:
         await message.answer(f"❌ Не удалось отправить сообщение игроку (возможно, он заблокировал бота).", reply_markup=main_keyboard)
-        
-    await state.clear()
-
-async def main():
-    init_db()
-    await dp.start_polling(bot)
-
-if __name__ == "__main__":
-    asyncio.run(main())
