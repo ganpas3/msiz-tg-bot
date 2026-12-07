@@ -1,10 +1,13 @@
 import os
 import re
+import sys
 import sqlite3
 import asyncio
 import logging
+import traceback
 from datetime import datetime
-from aiogram import Bot, Dispatcher, types, F
+from typing import Callable, Dict, Any, Awaitable
+from aiogram import Bot, Dispatcher, types, F, BaseMiddleware
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -13,10 +16,18 @@ from aiogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton
 )
 
+# Настройка вывода ошибок в консоль для отладки
+def exception_handler(exc_type, exc_value, exc_traceback):
+    traceback.print_exception(exc_type, exc_value, exc_traceback)
+sys.excepthook = exception_handler
+
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 # Главный админ (только он может добавлять/удалять других админов)
 SUPER_ADMIN = 5281048084
+
+# Путь к базе данных в защищенной папке data
+DB_PATH = "data/users.db"
 
 BANNED_NICKS = {"svekla2303", "thelegendim", "30suharik03"}
 
@@ -34,10 +45,11 @@ def is_valid_mc_nickname(nickname: str) -> bool:
 
 # --- РАБОТА С БАЗОЙ ДАННЫХ ---
 def init_db():
-    conn = sqlite3.connect("users.db")
+    os.makedirs("data", exist_ok=True)
+    
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     
-    # Таблица с никами
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS nicknames (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,7 +60,6 @@ def init_db():
         )
     """)
     
-    # Миграция для старых баз
     cursor.execute("PRAGMA table_info(nicknames)")
     columns = [info[1] for info in cursor.fetchall()]
     if "is_accepted" not in columns:
@@ -57,7 +68,6 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_nickname_lower ON nicknames (LOWER(nickname))")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_id ON nicknames (user_id)")
     
-    # Таблица первых ников
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS user_first (
             user_id INTEGER PRIMARY KEY,
@@ -65,7 +75,6 @@ def init_db():
         )
     """)
     
-    # Таблица администраторов
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS admins (
             user_id INTEGER PRIMARY KEY
@@ -73,7 +82,14 @@ def init_db():
     """)
     cursor.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (SUPER_ADMIN,))
     
-    # Таблица жалоб
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS admin_info (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT
+        )
+    """)
+    
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS complaints (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,12 +100,40 @@ def init_db():
         )
     """)
     
+    # Таблица настроек (для группы и тем)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    
+    conn.commit()
+    conn.close()
+
+
+def get_setting(key: str):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def set_setting(key: str, value: str):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO settings (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    """, (key, value))
     conn.commit()
     conn.close()
 
 
 def get_admins() -> list[int]:
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT user_id FROM admins")
     rows = cursor.fetchall()
@@ -102,7 +146,7 @@ def is_admin(user_id: int) -> bool:
 
 
 def add_admin(user_id: int) -> bool:
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     try:
         cursor.execute("INSERT INTO admins (user_id) VALUES (?)", (user_id,))
@@ -117,17 +161,41 @@ def add_admin(user_id: int) -> bool:
 def remove_admin(user_id: int) -> bool:
     if user_id == SUPER_ADMIN:
         return False
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM admin_info WHERE user_id = ?", (user_id,))
     deleted = cursor.rowcount > 0
     conn.commit()
     conn.close()
     return deleted
 
 
+def update_admin_info(user_id: int, username: str, first_name: str):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO admin_info (user_id, username, first_name) 
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET 
+            username = excluded.username, 
+            first_name = excluded.first_name
+    """, (user_id, username, first_name))
+    conn.commit()
+    conn.close()
+
+
+def get_admin_info(user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("SELECT username, first_name FROM admin_info WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row
+
+
 def get_first_nickname(user_id: int):
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT first_nickname FROM user_first WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
@@ -136,7 +204,7 @@ def get_first_nickname(user_id: int):
 
 
 def get_all_nicknames(user_id: int):
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
         "SELECT nickname, is_accepted FROM nicknames WHERE user_id = ? ORDER BY id ASC",
@@ -148,7 +216,7 @@ def get_all_nicknames(user_id: int):
 
 
 def is_nickname_taken_by_other(nickname: str, current_user_id: int) -> bool:
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
         "SELECT 1 FROM nicknames WHERE LOWER(nickname) = LOWER(?) AND user_id != ? LIMIT 1",
@@ -160,7 +228,7 @@ def is_nickname_taken_by_other(nickname: str, current_user_id: int) -> bool:
 
 
 def has_user_sent_nickname(nickname: str, user_id: int) -> bool:
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
         "SELECT 1 FROM nicknames WHERE LOWER(nickname) = LOWER(?) AND user_id = ? LIMIT 1",
@@ -172,7 +240,7 @@ def has_user_sent_nickname(nickname: str, user_id: int) -> bool:
 
 
 def save_nickname(user_id: int, nickname: str):
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
         "INSERT INTO nicknames (user_id, nickname, is_accepted, created_at) VALUES (?, ?, 0, ?)",
@@ -187,7 +255,7 @@ def save_nickname(user_id: int, nickname: str):
 
 
 def mark_last_nickname_accepted(user_id: int):
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("""
         UPDATE nicknames 
@@ -203,7 +271,7 @@ def mark_last_nickname_accepted(user_id: int):
 
 
 def reject_last_nickname(user_id: int):
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     
     cursor.execute("SELECT id FROM nicknames WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,))
@@ -221,7 +289,7 @@ def reject_last_nickname(user_id: int):
 
 
 def clear_nickname_history(user_id: int) -> int:
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("DELETE FROM nicknames WHERE user_id = ?", (user_id,))
     deleted = cursor.rowcount
@@ -232,7 +300,7 @@ def clear_nickname_history(user_id: int) -> int:
 
 
 def save_complaint(user_id: int, text: str) -> int:
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
         "INSERT INTO complaints (user_id, text, is_closed, created_at) VALUES (?, ?, 0, ?)",
@@ -245,7 +313,7 @@ def save_complaint(user_id: int, text: str) -> int:
 
 
 def close_complaint(complaint_id: int):
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("UPDATE complaints SET is_closed = 1 WHERE id = ?", (complaint_id,))
     conn.commit()
@@ -253,12 +321,39 @@ def close_complaint(complaint_id: int):
 
 
 def get_active_complaints():
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT id, user_id, text, created_at FROM complaints WHERE is_closed = 0 ORDER BY user_id, id ASC")
     rows = cursor.fetchall()
     conn.close()
     return rows
+
+
+# --- ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ДЛЯ ОТПРАВКИ В ГРУППУ ---
+async def send_to_moderation(text: str, kb: InlineKeyboardMarkup, thread_key: str):
+    """Отправляет сообщение либо в тему группы, либо в ЛС админам (если группа не настроена)."""
+    group_id = get_setting("moderation_group")
+    thread_id_str = get_setting(thread_key)
+    
+    if group_id and thread_id_str:
+        try:
+            await bot.send_message(
+                chat_id=int(group_id),
+                text=text,
+                message_thread_id=int(thread_id_str),
+                parse_mode="HTML",
+                reply_markup=kb
+            )
+            return
+        except Exception as e:
+            logging.error(f"Ошибка отправки в группу: {e}. Отправляем в ЛС.")
+    
+    # Если группы нет или произошла ошибка — шлем в ЛС
+    for admin_id in get_admins():
+        try:
+            await bot.send_message(admin_id, text, parse_mode="HTML", reply_markup=kb)
+        except Exception as e:
+            logging.error(f"Ошибка отправки админу {admin_id}: {e}")
 
 
 # --- СОСТОЯНИЯ И КНОПКИ ---
@@ -285,6 +380,25 @@ complaint_keyboard = ReplyKeyboardMarkup(
 )
 
 
+# --- МИДЛВАРЬ ДЛЯ КЭША ИМЕН АДМИНОВ ---
+class AdminCacheMiddleware(BaseMiddleware):
+    async def __call__(
+        self,
+        handler: Callable[[types.Message, Dict[str, Any]], Awaitable[Any]],
+        event: types.Message,
+        data: Dict[str, Any]
+    ) -> Any:
+        if event.from_user and is_admin(event.from_user.id):
+            update_admin_info(
+                event.from_user.id,
+                event.from_user.username or "",
+                event.from_user.first_name or ""
+            )
+        return await handler(event, data)
+
+dp.message.middleware(AdminCacheMiddleware())
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
@@ -304,40 +418,49 @@ async def process_whitelist_btn(message: types.Message, state: FSMContext):
 @dp.message(BotStates.waiting_for_nickname)
 async def get_nickname(message: types.Message, state: FSMContext):
     if not message.text:
-        return await message.answer("❌ Пожалуйста, отправь игровой ник текстом.")
+        await state.clear()
+        return await message.answer("❌ Пожалуйста, отправь игровой ник текстом.", reply_markup=main_keyboard)
 
     nickname = message.text.strip()
     user = message.from_user
 
     if not is_valid_mc_nickname(nickname):
+        await state.clear()
         return await message.answer(
             "❌ <b>Некорректный никнейм для Minecraft!</b>\n\n"
             "Ник должен соответствовать правилам игры:\n"
             "• Длина от <b>3 до 16 символов</b>\n"
             "• Только <b>латинские буквы</b> (a–z, A–Z), <b>цифры</b> (0–9) и <b>нижнее подчеркивание</b> (_)\n"
             "• Без пробелов и русских букв",
-            parse_mode="HTML"
+            parse_mode="HTML",
+            reply_markup=main_keyboard
         )
 
     if nickname.lower() in BANNED_NICKS:
+        await state.clear()
         return await message.answer(
             "⛔ <b>Заявка отклонена!</b>\n"
             "Этот игровой никнейм находится в перманентном бане на сервере.",
-            parse_mode="HTML"
+            parse_mode="HTML",
+            reply_markup=main_keyboard
         )
 
     if has_user_sent_nickname(nickname, user.id):
+        await state.clear()
         return await message.answer(
             "❌ <b>Вы уже отправляли этот никнейм ранее!</b>\n"
             "Пожалуйста, введите другой ник или дождитесь рассмотрения уже отправленной заявки.",
-            parse_mode="HTML"
+            parse_mode="HTML",
+            reply_markup=main_keyboard
         )
 
     if is_nickname_taken_by_other(nickname, user.id):
+        await state.clear()
         return await message.answer(
             "❌ <b>Этот никнейм уже занят!</b>\n"
             "Игрок с таким ником уже подавал заявку в вайтлист.",
-            parse_mode="HTML"
+            parse_mode="HTML",
+            reply_markup=main_keyboard
         )
 
     first_nickname = get_first_nickname(user.id)
@@ -373,11 +496,7 @@ async def get_nickname(message: types.Message, state: FSMContext):
         [InlineKeyboardButton(text="💬 Ответить игроку", callback_data=f"reply_{user.id}")]
     ])
 
-    for admin_id in get_admins():
-        try:
-            await bot.send_message(admin_id, admin_text, parse_mode="HTML", reply_markup=admin_kb)
-        except Exception as e:
-            logging.error(f"Ошибка отправки админу {admin_id}: {e}")
+    await send_to_moderation(admin_text, admin_kb, "topic_whitelist")
 
     await message.answer("✅ Твой ник отправлен администрации! Ожидай добавления.", reply_markup=main_keyboard)
     await state.clear()
@@ -431,22 +550,42 @@ async def finish_complaint(message: types.Message, state: FSMContext):
         [InlineKeyboardButton(text="💬 Ответить по жалобе", callback_data=f"reply_{user.id}")]
     ])
 
-    for admin_id in get_admins():
-        try:
-            await bot.send_message(admin_id, admin_text, parse_mode="HTML", reply_markup=admin_kb)
-            for m in media:
-                m_type = m["type"]
-                file_id = m["file_id"]
-                caption = m.get("caption", "")
+    # Отправляем в тему
+    await send_to_moderation(admin_text, admin_kb, "topic_complaints")
+    
+    # Медиа отправляем туда же
+    group_id = get_setting("moderation_group")
+    thread_id_str = get_setting("topic_complaints")
+    
+    for m in media:
+        m_type = m["type"]
+        file_id = m["file_id"]
+        caption = m.get("caption", "")
+        
+        # Определяем, куда шлем медиа
+        if group_id and thread_id_str:
+            try:
+                if m_type == "photo":
+                    await bot.send_photo(int(group_id), photo=file_id, caption=caption, message_thread_id=int(thread_id_str))
+                elif m_type == "video":
+                    await bot.send_video(int(group_id), video=file_id, caption=caption, message_thread_id=int(thread_id_str))
+                elif m_type == "document":
+                    await bot.send_document(int(group_id), document=file_id, caption=caption, message_thread_id=int(thread_id_str))
+                continue
+            except Exception as e:
+                logging.error(f"Ошибка отправки медиа в группу: {e}")
                 
+        # Если не в группу, то в ЛС
+        for admin_id in get_admins():
+            try:
                 if m_type == "photo":
                     await bot.send_photo(admin_id, photo=file_id, caption=caption)
                 elif m_type == "video":
                     await bot.send_video(admin_id, video=file_id, caption=caption)
                 elif m_type == "document":
                     await bot.send_document(admin_id, document=file_id, caption=caption)
-        except Exception as e:
-            logging.error(f"Ошибка отправки админу {admin_id}: {e}")
+            except Exception as e:
+                pass
 
     await message.answer("✅ Жалоба передана администрации. Спасибо за обращение!", reply_markup=main_keyboard)
     await state.clear()
@@ -670,6 +809,49 @@ async def process_complaint_close_btn(callback: types.CallbackQuery):
     await callback.answer("Жалоба закрыта.")
 
 
+# --- НАСТРОЙКА ГРУППЫ И ТЕМ (ТОЛЬКО ДЛЯ ГЛАВНОГО АДМИНА) ---
+@dp.message(Command("set_group"))
+async def cmd_set_group(message: types.Message):
+    if message.from_user.id != SUPER_ADMIN:
+        return
+    
+    if message.chat.type not in ["group", "supergroup"]:
+        return await message.answer("❌ Эту команду нужно вызывать внутри группы модерации.")
+        
+    set_setting("moderation_group", str(message.chat.id))
+    await message.answer(f"✅ Группа модерации успешно установлена! ID: <code>{message.chat.id}</code>", parse_mode="HTML")
+
+
+@dp.message(Command("set_topic_whitelist"))
+async def cmd_set_topic_whitelist(message: types.Message):
+    if message.from_user.id != SUPER_ADMIN:
+        return
+        
+    if message.chat.type not in ["group", "supergroup"]:
+        return await message.answer("❌ Эту команду нужно вызывать внутри темы для вайтлиста в группе.")
+        
+    if not message.message_thread_id:
+        return await message.answer("❌ Эту команду нужно вызывать внутри темы (топика), а не в общем чате.")
+
+    set_setting("topic_whitelist", str(message.message_thread_id))
+    await message.answer("✅ Тема для заявок в вайтлист успешно настроена!")
+
+
+@dp.message(Command("set_topic_complaints"))
+async def cmd_set_topic_complaints(message: types.Message):
+    if message.from_user.id != SUPER_ADMIN:
+        return
+        
+    if message.chat.type not in ["group", "supergroup"]:
+        return await message.answer("❌ Эту команду нужно вызывать внутри темы для жалоб в группе.")
+        
+    if not message.message_thread_id:
+        return await message.answer("❌ Эту команду нужно вызывать внутри темы (топика), а не в общем чате.")
+
+    set_setting("topic_complaints", str(message.message_thread_id))
+    await message.answer("✅ Тема для жалоб успешно настроена!")
+
+
 # --- КОМАНДА /clear_nicks <user_id> ---
 @dp.message(Command("clear_nicks"))
 async def cmd_clear_nicks(message: types.Message):
@@ -712,7 +894,7 @@ async def cmd_user_nicks(message: types.Message):
             parse_mode="HTML"
         )
 
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
         "SELECT nickname, is_accepted, created_at FROM nicknames WHERE user_id = ? ORDER BY id ASC",
@@ -745,7 +927,7 @@ async def cmd_all_nicks(message: types.Message):
     if not is_admin(message.from_user.id):
         return
 
-    conn = sqlite3.connect("users.db")
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("SELECT user_id, nickname, is_accepted FROM nicknames ORDER BY user_id, id ASC")
     rows = cursor.fetchall()
@@ -848,7 +1030,7 @@ async def cmd_help(message: types.Message):
     text = (
         "🛠 <b>Доступные команды для администраторов:</b>\n\n"
         "🔹 <code>/help</code> — Показать этот список команд.\n"
-        "🔹 <code>/user_nicks &lt;id&gt;</code> — История ников игрока (или ответом на пересланное сообщение игрока).\n"
+        "🔹 <code>/user_nicks &lt;id&gt;</code> — История ников игрока (или реплаем на сообщение).\n"
         "🔹 <code>/all_nicks</code> — Показать всю базу никнеймов.\n"
         "🔹 <code>/clear_nicks &lt;id&gt;</code> — Очистить историю ников игрока.\n"
         "🔹 <code>/active_complaints</code> — Показать список активных жалоб."
@@ -866,7 +1048,10 @@ async def cmd_help_gl(message: types.Message):
         "👑 <b>Доступные команды для главного администратора:</b>\n\n"
         "🔸 <code>/add_admin &lt;id&gt;</code> — Выдать права администратора.\n"
         "🔸 <code>/remove_admin &lt;id&gt;</code> — Забрать права администратора.\n"
-        "🔸 <code>/list_admins</code> — Показать список всех администраторов."
+        "🔸 <code>/list_admins</code> — Показать список всех администраторов.\n"
+        "🔸 <code>/set_group</code> — Привязать группу модерации (вызывать в группе).\n"
+        "🔸 <code>/set_topic_whitelist</code> — Указать тему для заявок (в теме).\n"
+        "🔸 <code>/set_topic_complaints</code> — Указать тему для жалоб (в теме)."
     )
     await message.answer(text, parse_mode="HTML")
 
@@ -927,15 +1112,23 @@ async def cmd_list_admins(message: types.Message):
     text = "👑 <b>Список администраторов:</b>\n\n"
     
     for admin_id in admins:
-        display_name = f"ID: {admin_id}"
-        try:
-            chat = await bot.get_chat(admin_id)
-            if chat.username:
-                display_name = f"@{chat.username}"
-            elif chat.first_name:
-                display_name = chat.first_name
-        except Exception:
-            pass
+        info = get_admin_info(admin_id)
+        if info and (info[0] or info[1]):
+            username, first_name = info
+            if username:
+                display_name = f"@{username}"
+            else:
+                display_name = first_name
+        else:
+            display_name = f"ID: {admin_id}"
+            try:
+                chat = await bot.get_chat(admin_id)
+                if chat.username:
+                    display_name = f"@{chat.username}"
+                elif chat.first_name:
+                    display_name = chat.first_name
+            except Exception:
+                pass
             
         text += f"• {display_name} (<code>{admin_id}</code>)\n"
         
